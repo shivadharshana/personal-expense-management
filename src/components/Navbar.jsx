@@ -1,7 +1,9 @@
-
 import { Link } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
 
 function Navbar() {
+  const { user } = useAuth();
+
   return (
     <nav className="navbar">
       <div className="navbar-logo">
@@ -16,13 +18,21 @@ function Navbar() {
       </div>
 
       <div className="navbar-actions">
-        <Link to="/login" className="login-btn">
-          Login
-        </Link>
+        {user ? (
+          <Link to="/dashboard" className="signup-btn">
+            Dashboard
+          </Link>
+        ) : (
+          <>
+            <Link to="/login" className="login-btn">
+              Login
+            </Link>
 
-        <Link to="/register" className="signup-btn">
-          Get Started
-        </Link>
+            <Link to="/register" className="signup-btn">
+              Get Started
+            </Link>
+          </>
+        )}
       </div>
     </nav>
   );
