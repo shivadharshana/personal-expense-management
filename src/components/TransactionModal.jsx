@@ -114,7 +114,7 @@ function TransactionModal({ transaction, onClose, onSubmit, isSubmitting }) {
           </button>
         </div>
 
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} noValidate>
           <div className="form-group">
             <label htmlFor="tx-title">Title</label>
             <input
@@ -122,7 +122,10 @@ function TransactionModal({ transaction, onClose, onSubmit, isSubmitting }) {
               type="text"
               placeholder="e.g., Grocery Shopping, Monthly Salary"
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => {
+                setTitle(e.target.value);
+                if (formError) setFormError("");
+              }}
               required
             />
           </div>
@@ -133,7 +136,10 @@ function TransactionModal({ transaction, onClose, onSubmit, isSubmitting }) {
               <select
                 id="tx-type"
                 value={type}
-                onChange={(e) => setType(e.target.value)}
+                onChange={(e) => {
+                  setType(e.target.value);
+                  if (formError) setFormError("");
+                }}
                 required
               >
                 <option value="expense">Expense</option>
@@ -150,7 +156,10 @@ function TransactionModal({ transaction, onClose, onSubmit, isSubmitting }) {
                 step="0.01"
                 placeholder="0.00"
                 value={amount}
-                onChange={(e) => setAmount(e.target.value)}
+                onChange={(e) => {
+                  setAmount(e.target.value);
+                  if (formError) setFormError("");
+                }}
                 required
               />
             </div>
@@ -162,7 +171,10 @@ function TransactionModal({ transaction, onClose, onSubmit, isSubmitting }) {
               <select
                 id="tx-category"
                 value={category}
-                onChange={(e) => setCategory(e.target.value)}
+                onChange={(e) => {
+                  setCategory(e.target.value);
+                  if (formError) setFormError("");
+                }}
                 required
               >
                 {availableCategories.map((option) => (
@@ -179,7 +191,10 @@ function TransactionModal({ transaction, onClose, onSubmit, isSubmitting }) {
                 id="tx-date"
                 type="date"
                 value={date}
-                onChange={(e) => setDate(e.target.value)}
+                onChange={(e) => {
+                  setDate(e.target.value);
+                  if (formError) setFormError("");
+                }}
                 required
               />
             </div>

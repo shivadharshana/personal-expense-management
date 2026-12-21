@@ -5,6 +5,7 @@ import {
   logoutUser,
   registerUser,
 } from "../services/api";
+import { disconnectSocket } from "../services/socket";
 
 const AuthContext = createContext(null);
 
@@ -48,8 +49,12 @@ export function AuthProvider({ children }) {
   };
 
   const logout = async () => {
-    await logoutUser();
-    setUser(null);
+    try {
+      await logoutUser();
+    } finally {
+      disconnectSocket();
+      setUser(null);
+    }
   };
 
   return (

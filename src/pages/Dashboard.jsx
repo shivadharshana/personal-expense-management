@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import ConnectionStatus from "../components/ConnectionStatus";
+import LiveActivityFeed from "../components/LiveActivityFeed";
 import Sidebar from "../components/Sidebar";
 import SummaryCard from "../components/SummaryCard";
 import TransactionList from "../components/TransactionList";
@@ -11,13 +13,37 @@ import {
   fetchTransactions,
   updateTransaction,
 } from "../services/api";
+import { connectSocket } from "../services/socket";
+
+const MAX_ACTIVITY_ITEMS = 8;
 
 const formatCurrency = (amount) => {
-  const absFormatted = Math.abs(amount).toLocaleString("en-IN", {
+  const numericAmount = Number(amount) || 0;
+  const absFormatted = Math.abs(numericAmount).toLocaleString("en-IN", {
     minimumFractionDigits: 0,
     maximumFractionDigits: 2,
   });
-  return amount < 0 ? `-₹${absFormatted}` : `₹${absFormatted}`;
+  return numericAmount < 0 ? `-₹${absFormatted}` : `₹${absFormatted}`;
+};
+
+const sortTransactions = (items) =>
+  [...items].sort((a, b) => {
+    const dateDiff = new Date(b.date) - new Date(a.date);
+    if (dateDiff !== 0) {
+      return dateDiff;
+    }
+    return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+  });
+
+const upsertTransaction = (items, incoming) => {
+  if (!incoming || !incoming._id) {
+    return items;
+  }
+  const exists = items.some((item) => item._id === incoming._id);
+  const next = exists
+    ? items.map((item) => (item._id === incoming._id ? incoming : item))
+    : [incoming, ...items];
+  return sortTransactions(next);
 };
 
 const getLastSixMonthsSeries = (transactions) => {
@@ -66,12 +92,58 @@ function Dashboard() {
   const [deletingId, setDeletingId] = useState(null);
   const [showAll, setShowAll] = useState(false);
 
+  const [socketStatus, setSocketStatus] = useState("connecting");
+  const [activities, setActivities] = useState([]);
+
+  const successTimerRef = useRef(null);
+  const hasConnectedOnceRef = useRef(false);
+  const seenActivityKeysRef = useRef(new Set());
+
+  const showTemporarySuccess = useCallback((message) => {
+    setSuccessMessage(message);
+    if (successTimerRef.current) {
+      clearTimeout(successTimerRef.current);
+    }
+    successTimerRef.current = setTimeout(() => {
+      setSuccessMessage((current) => (current === message ? "" : current));
+    }, 3500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (successTimerRef.current) {
+        clearTimeout(successTimerRef.current);
+      }
+    };
+  }, []);
+
+  const recordActivity = useCallback((eventKey, kind, message, timestamp) => {
+    if (seenActivityKeysRef.current.has(eventKey)) {
+      return;
+    }
+    seenActivityKeysRef.current.add(eventKey);
+    if (seenActivityKeysRef.current.size > 100) {
+      const oldest = seenActivityKeysRef.current.values().next().value;
+      seenActivityKeysRef.current.delete(oldest);
+    }
+
+    setActivities((prev) => [
+      {
+        id: eventKey,
+        kind,
+        message,
+        timestamp: timestamp || new Date().toISOString(),
+      },
+      ...prev,
+    ].slice(0, MAX_ACTIVITY_ITEMS));
+  }, []);
+
   const loadTransactions = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
       const data = await fetchTransactions();
-      setTransactions(data);
+      setTransactions(sortTransactions(data));
     } catch (err) {
       if (err.status === 401) {
         setUser(null);
@@ -83,13 +155,25 @@ function Dashboard() {
     }
   }, [setUser]);
 
+  const syncTransactionsSilently = useCallback(async () => {
+    try {
+      const data = await fetchTransactions();
+      setTransactions(sortTransactions(data));
+      setError("");
+    } catch (err) {
+      if (err.status === 401) {
+        setUser(null);
+      }
+    }
+  }, [setUser]);
+
   useEffect(() => {
     let ignore = false;
 
     fetchTransactions()
       .then((data) => {
         if (!ignore) {
-          setTransactions(data);
+          setTransactions(sortTransactions(data));
           setError("");
         }
       })
@@ -113,12 +197,122 @@ function Dashboard() {
     };
   }, [setUser]);
 
-  const showTemporarySuccess = (message) => {
-    setSuccessMessage(message);
-    setTimeout(() => {
-      setSuccessMessage((current) => (current === message ? "" : current));
-    }, 3500);
-  };
+  // Real-time Socket.IO subscription scoped to the authenticated user's private room
+  useEffect(() => {
+    if (!user?.id) {
+      return undefined;
+    }
+
+    let isActive = true;
+    const socket = connectSocket();
+
+    const handleConnect = () => {
+      if (!isActive) return;
+      setSocketStatus("connected");
+      if (hasConnectedOnceRef.current) {
+        syncTransactionsSilently();
+      }
+      hasConnectedOnceRef.current = true;
+    };
+
+    const handleDisconnect = () => {
+      if (!isActive) return;
+      setSocketStatus("disconnected");
+    };
+
+    const handleReconnectAttempt = () => {
+      if (!isActive) return;
+      setSocketStatus("connecting");
+    };
+
+    const handleConnectError = (err) => {
+      if (!isActive) return;
+      const message = String(err?.message || "").toLowerCase();
+      if (message.includes("authentication") || message.includes("session")) {
+        setSocketStatus("disconnected");
+        return;
+      }
+      setSocketStatus("connecting");
+    };
+
+    const handleTransactionCreated = (payload) => {
+      if (!isActive) return;
+      const tx = payload?.transaction;
+      if (!tx?._id) return;
+
+      setTransactions((prev) => upsertTransaction(prev, tx));
+
+      const txTypeLabel = tx.type === "income" ? "income" : "expense";
+      const eventKey = `created:${tx._id}:${payload?.timestamp || ""}`;
+      recordActivity(
+        eventKey,
+        "created",
+        `New ${txTypeLabel} added: ${tx.title} – ${formatCurrency(tx.amount)}`,
+        payload?.timestamp
+      );
+    };
+
+    const handleTransactionUpdated = (payload) => {
+      if (!isActive) return;
+      const tx = payload?.transaction;
+      if (!tx?._id) return;
+
+      setTransactions((prev) => upsertTransaction(prev, tx));
+
+      const eventKey = `updated:${tx._id}:${payload?.timestamp || ""}`;
+      recordActivity(
+        eventKey,
+        "updated",
+        `Transaction updated: ${tx.title} – ${formatCurrency(tx.amount)}`,
+        payload?.timestamp
+      );
+    };
+
+    const handleTransactionDeleted = (payload) => {
+      if (!isActive) return;
+      const deletedId = payload?.transactionId || payload?.transaction?._id;
+      if (!deletedId) return;
+
+      setTransactions((prev) => prev.filter((item) => item._id !== deletedId));
+
+      const tx = payload?.transaction;
+      const txTypeLabel = tx?.type === "income" ? "income" : "expense";
+      const label = tx?.title
+        ? `${tx.title} ${txTypeLabel}`
+        : `Transaction`;
+      const eventKey = `deleted:${deletedId}:${payload?.timestamp || ""}`;
+      recordActivity(
+        eventKey,
+        "deleted",
+        `Transaction deleted: ${label}.`,
+        payload?.timestamp
+      );
+    };
+
+    socket.on("connect", handleConnect);
+    socket.on("disconnect", handleDisconnect);
+    socket.on("connect_error", handleConnectError);
+    socket.io.on("reconnect_attempt", handleReconnectAttempt);
+    socket.on("transaction:created", handleTransactionCreated);
+    socket.on("transaction:updated", handleTransactionUpdated);
+    socket.on("transaction:deleted", handleTransactionDeleted);
+
+    if (socket.connected) {
+      hasConnectedOnceRef.current = true;
+      queueMicrotask(handleConnect);
+    }
+
+    return () => {
+      isActive = false;
+      socket.off("connect", handleConnect);
+      socket.off("disconnect", handleDisconnect);
+      socket.off("connect_error", handleConnectError);
+      socket.io.off("reconnect_attempt", handleReconnectAttempt);
+      socket.off("transaction:created", handleTransactionCreated);
+      socket.off("transaction:updated", handleTransactionUpdated);
+      socket.off("transaction:deleted", handleTransactionDeleted);
+    };
+  }, [user?.id, recordActivity, syncTransactionsSilently]);
 
   const { totalIncome, totalExpenses, availableBalance, incomeCount, expenseCount } =
     useMemo(() => {
@@ -185,22 +379,22 @@ function Dashboard() {
     try {
       if (editingTransaction) {
         const updated = await updateTransaction(editingTransaction._id, formData);
-        setTransactions((prev) =>
-          prev
-            .map((item) => (item._id === updated._id ? updated : item))
-            .sort((a, b) => new Date(b.date) - new Date(a.date))
-        );
+        setTransactions((prev) => upsertTransaction(prev, updated));
         showTemporarySuccess("Transaction updated successfully.");
       } else {
         const created = await createTransaction(formData);
-        setTransactions((prev) =>
-          [created, ...prev].sort((a, b) => new Date(b.date) - new Date(a.date))
-        );
+        setTransactions((prev) => upsertTransaction(prev, created));
         showTemporarySuccess("Transaction added successfully.");
       }
 
       setIsModalOpen(false);
       setEditingTransaction(null);
+    } catch (err) {
+      if (err.status === 401) {
+        setUser(null);
+        return;
+      }
+      throw err;
     } finally {
       setIsSubmitting(false);
     }
@@ -214,6 +408,10 @@ function Dashboard() {
       setTransactions((prev) => prev.filter((item) => item._id !== id));
       showTemporarySuccess("Transaction deleted successfully.");
     } catch (err) {
+      if (err.status === 401) {
+        setUser(null);
+        return;
+      }
       setError(err.message || "Failed to delete transaction.");
     } finally {
       setDeletingId(null);
@@ -235,13 +433,16 @@ function Dashboard() {
             </p>
           </div>
 
-          <button
-            type="button"
-            className="add-transaction-btn"
-            onClick={handleOpenAddModal}
-          >
-            + Add Transaction
-          </button>
+          <div className="header-actions">
+            <ConnectionStatus status={socketStatus} />
+            <button
+              type="button"
+              className="add-transaction-btn"
+              onClick={handleOpenAddModal}
+            >
+              + Add Transaction
+            </button>
+          </div>
         </header>
 
         {/* Feedback Banners */}
@@ -291,63 +492,70 @@ function Dashboard() {
           />
         </section>
 
-        {/* Income vs Expenses Chart */}
-        <section className="dashboard-panel simple-chart-panel">
-          <div className="panel-heading">
-            <div>
-              <h2>Income vs Expenses</h2>
-              <p>Monthly activity over the last six months</p>
+        {/* Chart and Live Activity Feed */}
+        <div className="dashboard-middle">
+          <section className="dashboard-panel">
+            <div className="panel-heading">
+              <div>
+                <h2>Income vs Expenses</h2>
+                <p>Monthly activity over the last six months</p>
+              </div>
+
+              <span className="chart-period">Last 6 months</span>
             </div>
 
-            <span className="chart-period">Last 6 months</span>
-          </div>
+            <div className="chart-legend">
+              <span>
+                <i className="legend-income"></i> Income
+              </span>
+              <span>
+                <i className="legend-expense"></i> Expenses
+              </span>
+            </div>
 
-          <div className="chart-legend">
-            <span>
-              <i className="legend-income"></i> Income
-            </span>
-            <span>
-              <i className="legend-expense"></i> Expenses
-            </span>
-          </div>
+            <div className="bar-chart">
+              {monthlySeries.map((item) => {
+                const incomeHeight =
+                  item.income > 0
+                    ? `${Math.max((item.income / maxChartAmount) * 100, 6)}%`
+                    : "4px";
+                const expenseHeight =
+                  item.expense > 0
+                    ? `${Math.max((item.expense / maxChartAmount) * 100, 6)}%`
+                    : "4px";
 
-          <div className="bar-chart">
-            {monthlySeries.map((item) => {
-              const incomeHeight =
-                item.income > 0
-                  ? `${Math.max((item.income / maxChartAmount) * 100, 6)}%`
-                  : "4px";
-              const expenseHeight =
-                item.expense > 0
-                  ? `${Math.max((item.expense / maxChartAmount) * 100, 6)}%`
-                  : "4px";
-
-              return (
-                <div className="chart-column" key={item.key}>
-                  <div className="bar-pair">
-                    <div
-                      className="chart-bar income-bar"
-                      style={{
-                        height: incomeHeight,
-                        opacity: item.income > 0 ? 1 : 0.25,
-                      }}
-                      title={`${item.label} Income: ${formatCurrency(item.income)}`}
-                    ></div>
-                    <div
-                      className="chart-bar expense-bar"
-                      style={{
-                        height: expenseHeight,
-                        opacity: item.expense > 0 ? 1 : 0.25,
-                      }}
-                      title={`${item.label} Expenses: ${formatCurrency(item.expense)}`}
-                    ></div>
+                return (
+                  <div className="chart-column" key={item.key}>
+                    <div className="bar-pair">
+                      <div
+                        className="chart-bar income-bar"
+                        style={{
+                          height: incomeHeight,
+                          opacity: item.income > 0 ? 1 : 0.25,
+                        }}
+                        title={`${item.label} Income: ${formatCurrency(item.income)}`}
+                      ></div>
+                      <div
+                        className="chart-bar expense-bar"
+                        style={{
+                          height: expenseHeight,
+                          opacity: item.expense > 0 ? 1 : 0.25,
+                        }}
+                        title={`${item.label} Expenses: ${formatCurrency(item.expense)}`}
+                      ></div>
+                    </div>
+                    <span>{item.label}</span>
                   </div>
-                  <span>{item.label}</span>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+                );
+              })}
+            </div>
+          </section>
+
+          <LiveActivityFeed
+            activities={activities}
+            onClear={() => setActivities([])}
+          />
+        </div>
 
         {/* Recent Transactions */}
         <section className="dashboard-panel recent-panel" id="transactions">

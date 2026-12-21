@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import Transaction from "../models/Transaction.js";
+import { emitTransactionEvent } from "../socket.js";
 
 const VALID_TYPES = ["income", "expense"];
 const UPDATABLE_FIELDS = ["title", "amount", "type", "category", "date", "note"];
@@ -189,6 +190,11 @@ export const createTransaction = async (req, res, next) => {
       user: req.user._id,
     });
 
+    emitTransactionEvent(req.user._id, "transaction:created", {
+      transaction,
+      timestamp: new Date().toISOString(),
+    });
+
     return res.status(201).json({
       status: "ok",
       message: "Transaction created successfully.",
@@ -245,6 +251,11 @@ export const updateTransaction = async (req, res, next) => {
       runValidators: true,
     });
 
+    emitTransactionEvent(req.user._id, "transaction:updated", {
+      transaction: updatedTransaction,
+      timestamp: new Date().toISOString(),
+    });
+
     return res.status(200).json({
       status: "ok",
       message: "Transaction updated successfully.",
@@ -287,6 +298,18 @@ export const deleteTransaction = async (req, res, next) => {
     }
 
     await existing.deleteOne();
+
+    emitTransactionEvent(req.user._id, "transaction:deleted", {
+      transactionId: existing._id.toString(),
+      transaction: {
+        _id: existing._id,
+        title: existing.title,
+        amount: existing.amount,
+        type: existing.type,
+        category: existing.category,
+      },
+      timestamp: new Date().toISOString(),
+    });
 
     return res.status(200).json({
       status: "ok",

@@ -9,17 +9,27 @@ const handleResponse = async (response) => {
       payload.message || `Request failed with status ${response.status}`
     );
     error.status = response.status;
+    error.errors = payload.errors || [];
     throw error;
   }
 
   return payload;
 };
 
-const apiFetch = (url, options = {}) =>
-  fetch(url, {
-    credentials: "include",
-    ...options,
-  });
+const apiFetch = async (url, options = {}) => {
+  try {
+    return await fetch(url, {
+      credentials: "include",
+      ...options,
+    });
+  } catch {
+    const error = new Error(
+      "Unable to reach the server. Please verify the backend is running."
+    );
+    error.status = 0;
+    throw error;
+  }
+};
 
 // Authentication APIs
 export const registerUser = async (userData) => {

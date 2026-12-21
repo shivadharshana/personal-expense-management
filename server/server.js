@@ -1,3 +1,4 @@
+import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import cookieParser from "cookie-parser";
@@ -9,6 +10,7 @@ import mongoose from "mongoose";
 import connectDB from "./config/db.js";
 import authRoutes from "./routes/authRoutes.js";
 import transactionRoutes from "./routes/transactionRoutes.js";
+import { initSocket } from "./socket.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -37,6 +39,7 @@ app.get("/api/health", async (req, res, next) => {
         status: "error",
         server: "running",
         database: "disconnected",
+        realtime: "ready",
         message: "Database connection is not active.",
       });
     }
@@ -47,6 +50,7 @@ app.get("/api/health", async (req, res, next) => {
       status: "ok",
       server: "running",
       database: "connected",
+      realtime: "ready",
       dbName: mongoose.connection.name,
     });
   } catch (error) {
@@ -54,9 +58,20 @@ app.get("/api/health", async (req, res, next) => {
   }
 });
 
+// Return a clear 503 error if MongoDB is disconnected before hitting DB-backed routes
+const ensureDatabaseConnected = (req, res, next) => {
+  if (mongoose.connection.readyState !== 1) {
+    return res.status(503).json({
+      status: "error",
+      message: "Database is temporarily unavailable. Please try again shortly.",
+    });
+  }
+  return next();
+};
+
 // Auth & Transaction API routes
-app.use("/api/auth", authRoutes);
-app.use("/api/transactions", transactionRoutes);
+app.use("/api/auth", ensureDatabaseConnected, authRoutes);
+app.use("/api/transactions", ensureDatabaseConnected, transactionRoutes);
 
 // 404 handler for unmatched routes
 app.use((req, res) => {
@@ -99,12 +114,26 @@ app.use((err, req, res, next) => {
     });
   }
 
+  if (
+    err.name === "MongoServerSelectionError" ||
+    err.name === "MongoNetworkError" ||
+    err.name === "MongooseServerSelectionError"
+  ) {
+    return res.status(503).json({
+      status: "error",
+      message: "Database connection error. Please try again shortly.",
+    });
+  }
+
   const statusCode = err.statusCode || 500;
   return res.status(statusCode).json({
     status: "error",
     message: err.message || "Internal server error",
   });
 });
+
+const httpServer = http.createServer(app);
+initSocket(httpServer);
 
 const startServer = async () => {
   try {
@@ -113,8 +142,8 @@ const startServer = async () => {
     console.error(`Database connection failed: ${error.message}`);
   }
 
-  app.listen(PORT, () => {
-    console.log(`Express server running on http://localhost:${PORT}`);
+  httpServer.listen(PORT, () => {
+    console.log(`Express + Socket.IO server running on http://localhost:${PORT}`);
   });
 };
 
